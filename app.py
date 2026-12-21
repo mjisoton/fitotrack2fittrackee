@@ -77,16 +77,36 @@ class FitTrackeeUnavailable(Exception):
     """FitTrackee could not be reached or failed in a way that is worth retrying later."""
 
 
-_token = None
-_token_lock = threading.Lock()
+# Session cookies set by FitTrackee >= 1.4 (flask-jwt-extended defaults).
+ACCESS_COOKIE = "access_token_cookie"
+CSRF_COOKIE = "csrf_access_token"
+
+# Headers that authenticate a request to FitTrackee, or None before the first login.
+_auth: dict | None = None
+_auth_lock = threading.Lock()
 
 
-def _get_token(stale: str | None = None) -> str:
-    """Return a cached auth token, logging in when there is none or when `stale` is the current one."""
-    global _token
-    with _token_lock:
-        if _token is not None and _token != stale:
-            return _token
+def _auth_from_cookies(cookies: dict) -> dict | None:
+    """Build request headers from FitTrackee's session cookies.
+
+    The cookies are sent as a plain Cookie header instead of through a cookie jar: FitTrackee
+    marks them Secure, and requests would not send Secure cookies to an internal http:// URL.
+    POSTs also need the CSRF token from the csrf_access_token cookie in X-CSRF-TOKEN.
+    """
+    if ACCESS_COOKIE not in cookies:
+        return None
+    headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())}
+    if CSRF_COOKIE in cookies:
+        headers["X-CSRF-TOKEN"] = cookies[CSRF_COOKIE]
+    return headers
+
+
+def _get_auth(stale: dict | None = None) -> dict:
+    """Return cached auth headers, logging in when there are none or when `stale` is current."""
+    global _auth
+    with _auth_lock:
+        if _auth is not None and _auth != stale:
+            return _auth
         try:
             r = requests.post(
                 f"{FITTRACKEE_URL}/api/auth/login",
@@ -95,27 +115,46 @@ def _get_token(stale: str | None = None) -> str:
             )
         except requests.RequestException as e:
             raise FitTrackeeUnavailable(f"login request failed: {e}") from e
+        if r.status_code in (400, 401, 403):
+            log.error("FitTrackee refused the login (HTTP %s %s): check FITTRACKEE_EMAIL and "
+                      "FITTRACKEE_PASSWORD", r.status_code, r.text[:200].strip())
         if r.status_code != 200:
             raise FitTrackeeUnavailable(f"login failed: HTTP {r.status_code} {r.text[:200]!r}")
-        try:
-            _token = r.json()["auth_token"]
-        except (ValueError, KeyError) as e:
-            raise FitTrackeeUnavailable(f"unexpected login response: {r.text[:200]!r}") from e
-        log.info("Logged in to FitTrackee")
-        return _token
+
+        auth = _auth_from_cookies(r.cookies.get_dict())  # FitTrackee >= 1.4
+        if auth is None:
+            try:  # older FitTrackee returned the JWT in the body
+                auth = {"Authorization": f"Bearer {r.json()['auth_token']}"}
+            except (ValueError, KeyError, TypeError):
+                pass
+        if auth is None:
+            log.error("FitTrackee login succeeded but returned neither a session cookie nor an "
+                      "auth_token; this FitTrackee version is not supported")
+            raise FitTrackeeUnavailable(f"unexpected login response: {r.text[:200]!r}")
+        _auth = auth
+        log.info("Logged in to FitTrackee (%s)", "cookie" if "Cookie" in auth else "bearer token")
+        return _auth
 
 
-def _upload(token: str, gpx: bytes, filename: str, data: dict) -> requests.Response:
+def _upload(auth: dict, gpx: bytes, filename: str, data: dict) -> requests.Response:
+    global _auth
     try:
-        return requests.post(
+        r = requests.post(
             f"{FITTRACKEE_URL}/api/workouts",
-            headers={"Authorization": f"Bearer {token}"},
+            headers=auth,
             files={"file": (filename, gpx, "application/gpx+xml")},
             data={"data": json.dumps(data)},
             timeout=(CONNECT_TIMEOUT, TIMEOUT),
         )
     except requests.RequestException as e:
         raise FitTrackeeUnavailable(f"upload request failed: {e}") from e
+    # FitTrackee sends a fresh session cookie when the current one is close to expiring.
+    refreshed = _auth_from_cookies(r.cookies.get_dict())
+    if refreshed is not None:
+        with _auth_lock:
+            _auth = refreshed
+        log.debug("FitTrackee refreshed the session cookie")
+    return r
 
 
 def deliver(gpx: bytes, filename: str, data: dict) -> requests.Response:
@@ -124,10 +163,10 @@ def deliver(gpx: bytes, filename: str, data: dict) -> requests.Response:
     Returns the response when FitTrackee gave a final answer (2xx, or a 4xx rejecting the
     workout). Raises FitTrackeeUnavailable when the upload should be retried later.
     """
-    token = _get_token()
-    r = _upload(token, gpx, filename, data)
-    if r.status_code == 401:  # token expired
-        r = _upload(_get_token(stale=token), gpx, filename, data)
+    auth = _get_auth()
+    r = _upload(auth, gpx, filename, data)
+    if r.status_code == 401:  # session expired
+        r = _upload(_get_auth(stale=auth), gpx, filename, data)
     if r.status_code == 401 or r.status_code >= 500 or r.status_code in (408, 429):
         raise FitTrackeeUnavailable(f"upload failed: HTTP {r.status_code} {r.text[:200]!r}")
     return r
