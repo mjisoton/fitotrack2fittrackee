@@ -1,0 +1,62 @@
+name: Release
+
+# Every push/merge to main: compute next semver (X.Y.Z) from conventional
+# commits, tag it, build the image and push it as X.Y.Z and latest.
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version and tag
+        id: tag
+        uses: mathieudutour/github-tag-action@v6.2
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          default_bump: patch          # no conventional prefix -> patch
+          release_branches: main
+          tag_prefix: v
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name (lowercase)
+        id: img
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # Only full X.Y.Z plus latest. No X.Y or X tags.
+          tags: |
+            ${{ steps.img.outputs.name }}:${{ steps.tag.outputs.new_version }}
+            ${{ steps.img.outputs.name }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.new_tag }}
+          NOTES: ${{ steps.tag.outputs.changelog }}
+        run: gh release create "$TAG" --title "$TAG" --notes "$NOTES"

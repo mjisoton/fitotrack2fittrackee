@@ -1,0 +1,13 @@
+# Add this service to the same compose stack/network as FitTrackee.
+services:
+  gpx-forwarder:
+    build: .
+    restart: unless-stopped
+    environment:
+      FITTRACKEE_URL: http://fittrackee:5000   # service name + internal port of FitTrackee
+      FITTRACKEE_EMAIL: ${FITTRACKEE_EMAIL}
+      FITTRACKEE_PASSWORD: ${FITTRACKEE_PASSWORD}
+      INCOMING_TOKEN: ${INCOMING_TOKEN}         # shared secret for callers
+      DEFAULT_SPORT_ID: "1"                     # 1 = Cycling (Sport) by default in FitTrackee
+    expose:
+      - "8000"   # point your reverse proxy at gpx-forwarder:8000
