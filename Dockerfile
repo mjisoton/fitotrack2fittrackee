@@ -1,9 +1,17 @@
 FROM python:3.13-slim
+# Unbuffered output so every log line shows up in `docker logs` immediately.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PORT=8000 \
+    SPOOL_DIR=/data/spool
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py .
-RUN useradd -r app && chown -R app /app
+# Fixed UID so a bind-mounted queue directory can be chowned to it (chown 10001 <dir>).
+RUN useradd -r -u 10001 app && mkdir -p /data/spool && chown -R app /data
+COPY app.py gunicorn.conf.py ./
 USER app
 EXPOSE 8000
-CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "2", "app:app"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+    CMD python -c "import os, urllib.request as u; u.urlopen('http://127.0.0.1:%s/health' % os.environ.get('PORT', '8000'), timeout=4)" || exit 1
+CMD ["gunicorn", "-c", "gunicorn.conf.py", "app:app"]

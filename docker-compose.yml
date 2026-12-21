@@ -9,5 +9,14 @@ services:
       FITTRACKEE_PASSWORD: ${FITTRACKEE_PASSWORD}
       INCOMING_TOKEN: ${INCOMING_TOKEN}         # shared secret for callers
       DEFAULT_SPORT_ID: "1"                     # 1 = Cycling (Sport) by default in FitTrackee
+      PORT: "8000"                              # port the service listens on inside the container
+    volumes:
+      - gpx-spool:/data/spool                   # uploads waiting for FitTrackee survive recreation
     expose:
       - "8000"   # point your reverse proxy at gpx-forwarder:8000
+    # To reach it from the host directly, publish host:container (container side = PORT):
+    # ports:
+    #   - "8430:8000"
+
+volumes:
+  gpx-spool:
